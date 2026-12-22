@@ -22,13 +22,23 @@ pub enum LogLevel {
 impl LogLevel {
     /// Parse a log level string from the config file.
     /// Accepts "error", "info", or "debug" (case-insensitive).
-    pub fn from_str(s: &str) -> Option<LogLevel> {
+    pub fn parse(s: &str) -> Option<LogLevel> {
         match s.to_lowercase().as_str() {
             "error" => Some(LogLevel::Error),
             "info" => Some(LogLevel::Info),
             "debug" => Some(LogLevel::Debug),
             _ => None,
         }
+    }
+}
+
+impl std::str::FromStr for LogLevel {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::parse(s).ok_or_else(|| {
+            format!("invalid LogLevel '{}' (expected error, info, or debug)", s)
+        })
     }
 }
 

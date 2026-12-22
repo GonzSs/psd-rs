@@ -109,22 +109,22 @@ pub fn cleanup_stale_locks(profile_path: &Path) {
 /// Only called during crash recovery, never during live sync.
 pub fn sanitize_chromium_preferences(profile_path: &Path) {
     let pref_path = profile_path.join("Preferences");
-    if pref_path.exists() {
-        if let Ok(content) = fs::read_to_string(&pref_path) {
-            let sanitized = content
-                .replace("\"exit_type\":\"Crashed\"", "\"exit_type\":\"Normal\"")
-                .replace("\"exit_type\": \"Crashed\"", "\"exit_type\": \"Normal\"")
-                .replace("\"exit_type\":\"SessionEnded\"", "\"exit_type\":\"Normal\"")
-                .replace(
-                    "\"exit_type\": \"SessionEnded\"",
-                    "\"exit_type\":\"Normal\"",
-                )
-                .replace("\"exited_cleanly\":false", "\"exited_cleanly\":true")
-                .replace("\"exited_cleanly\": false", "\"exited_cleanly\": true");
+    if pref_path.exists()
+        && let Ok(content) = fs::read_to_string(&pref_path)
+    {
+        let sanitized = content
+            .replace("\"exit_type\":\"Crashed\"", "\"exit_type\":\"Normal\"")
+            .replace("\"exit_type\": \"Crashed\"", "\"exit_type\": \"Normal\"")
+            .replace("\"exit_type\":\"SessionEnded\"", "\"exit_type\":\"Normal\"")
+            .replace(
+                "\"exit_type\": \"SessionEnded\"",
+                "\"exit_type\":\"Normal\"",
+            )
+            .replace("\"exited_cleanly\":false", "\"exited_cleanly\":true")
+            .replace("\"exited_cleanly\": false", "\"exited_cleanly\": true");
 
-            if sanitized != content {
-                let _ = fs::write(&pref_path, sanitized);
-            }
+        if sanitized != content {
+            let _ = fs::write(&pref_path, sanitized);
         }
     }
 }
@@ -238,12 +238,104 @@ fn is_flatpak_browser_running(profile_path: &Path, config: &BrowserConfig) -> bo
         let Ok(host_pid) = name_str.parse::<i32>() else {
             continue;
         };
-        if let Ok(meta) = entry.metadata() {
-            if meta.uid() == my_uid && pid_matches_browser(host_pid, config) {
+        if let Ok(meta) = entry.metadata()
+            && meta.uid() == my_uid
+            && pid_matches_browser(host_pid, config)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Detect running `Type generic` applications that do not create a traditional
+/// browser lock file (such as Tauri/WebKitGTK apps like `whatRust`).
+///
+/// Inspects `/proc/<pid>` processes owned by the current UID (excluding psd-rs)
+/// for either:
+/// 1. Executable / `comm` name matching `config.name` (or the trailing segment
+///    of `config.profile_dir_name` when at least 4 characters long).
+/// 2. Any open file descriptor in `/proc/<pid>/fd` pointing inside `profile_path`
+///    (also catches helper processes like `WebKitNetworkProcess` flushing SQLite).
+fn is_generic_app_running(profile_path: &Path, config: &BrowserConfig) -> bool {
+    let my_uid = unsafe { libc::getuid() };
+    let my_pid = std::process::id() as i32;
+    let canonical_profile = fs::canonicalize(profile_path).ok();
+
+    let name_token = config.name.trim().to_lowercase();
+    let profile_lower = config.profile_dir_name.trim().to_lowercase();
+    let segment_token = profile_lower
+        .rsplit(['.', '/'])
+        .next()
+        .filter(|s| s.len() >= 4)
+        .unwrap_or("");
+
+    let Ok(entries) = fs::read_dir("/proc") else {
+        return false;
+    };
+
+    for entry in entries.flatten() {
+        let file_name = entry.file_name();
+        let Some(name_str) = file_name.to_str() else {
+            continue;
+        };
+        let Ok(pid) = name_str.parse::<i32>() else {
+            continue;
+        };
+        if pid == my_pid {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if meta.uid() != my_uid {
+            continue;
+        }
+
+        if let Ok(comm) = fs::read_to_string(format!("/proc/{}/comm", pid)) {
+            let comm_lower = comm.trim().to_lowercase();
+            if (!name_token.is_empty() && comm_lower.contains(&name_token))
+                || (!segment_token.is_empty() && comm_lower.contains(segment_token))
+            {
                 return true;
             }
         }
+
+        if let Ok(exe_path) = fs::read_link(format!("/proc/{}/exe", pid)) {
+            let exe_str = exe_path.to_string_lossy();
+            let clean_exe = exe_str.strip_suffix(" (deleted)").unwrap_or(&exe_str);
+            if let Some(exe_name) = Path::new(clean_exe).file_name().and_then(|n| n.to_str()) {
+                let exe_lower = exe_name.to_lowercase();
+                if (!name_token.is_empty() && exe_lower.contains(&name_token))
+                    || (!segment_token.is_empty() && exe_lower.contains(segment_token))
+                {
+                    return true;
+                }
+            }
+        }
+
+        if let Ok(fds) = fs::read_dir(format!("/proc/{}/fd", pid)) {
+            for fd_entry in fds.flatten() {
+                if let Ok(target) = fs::read_link(fd_entry.path()) {
+                    let target_str = target.to_string_lossy();
+                    let clean_target = Path::new(
+                        target_str
+                            .strip_suffix(" (deleted)")
+                            .unwrap_or(&target_str),
+                    );
+                    if clean_target.starts_with(profile_path) {
+                        return true;
+                    }
+                    if let Some(ref canon) = canonical_profile
+                        && clean_target.starts_with(canon)
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
     }
+
     false
 }
 
@@ -261,14 +353,12 @@ pub fn inspect_browser_lock(
 
     // 1. Lock symlink (Firefox `lock -> 127.0.1.1:+PID`, Chromium `SingletonLock -> host-PID`)
     if let Ok(target) = fs::read_link(&lock_path) {
-        if let Some(target_str) = target.to_str() {
-            if let Some(pid) = extract_trailing_pid(target_str) {
-                if pid_matches_browser(pid, config)
-                    || is_flatpak_browser_running(profile_path, config)
-                {
-                    return LockStatus::Running;
-                }
-            }
+        if let Some(target_str) = target.to_str()
+            && let Some(pid) = extract_trailing_pid(target_str)
+            && (pid_matches_browser(pid, config)
+                || is_flatpak_browser_running(profile_path, config))
+        {
+            return LockStatus::Running;
         }
 
         if clean_stale {
@@ -284,29 +374,27 @@ pub fn inspect_browser_lock(
     }
 
     // 2. Regular PID lock file (used by some Generic applications)
-    if let Ok(meta) = fs::symlink_metadata(&lock_path) {
-        if meta.file_type().is_file() {
-            if let Ok(contents) = fs::read_to_string(&lock_path) {
-                if let Some(pid) = extract_trailing_pid(&contents) {
-                    if pid_matches_browser(pid, config)
-                        || is_flatpak_browser_running(profile_path, config)
-                    {
-                        return LockStatus::Running;
-                    }
-                }
-            }
-
-            if clean_stale {
-                log_info!(
-                    "[{}] Detected stale lock file {:?}. Cleaning up...",
-                    config.name,
-                    lock_path
-                );
-                let _ = fs::remove_file(&lock_path);
-                let _ = fs::remove_file(profile_path.join(".parentlock"));
-            }
-            return LockStatus::CleanedStale;
+    if let Ok(meta) = fs::symlink_metadata(&lock_path)
+        && meta.file_type().is_file()
+    {
+        if let Ok(contents) = fs::read_to_string(&lock_path)
+            && let Some(pid) = extract_trailing_pid(&contents)
+            && (pid_matches_browser(pid, config)
+                || is_flatpak_browser_running(profile_path, config))
+        {
+            return LockStatus::Running;
         }
+
+        if clean_stale {
+            log_info!(
+                "[{}] Detected stale lock file {:?}. Cleaning up...",
+                config.name,
+                lock_path
+            );
+            let _ = fs::remove_file(&lock_path);
+            let _ = fs::remove_file(profile_path.join(".parentlock"));
+        }
+        return LockStatus::CleanedStale;
     }
 
     // 3. Orphaned Firefox .parentlock without primary lock symlink
@@ -321,6 +409,11 @@ pub fn inspect_browser_lock(
             let _ = fs::remove_file(&parentlock);
         }
         return LockStatus::CleanedStale;
+    }
+
+    // 4. Lockfile-less Generic applications (e.g. Tauri/WebKitGTK apps like whatRust)
+    if config.browser_type == BrowserType::Generic && is_generic_app_running(profile_path, config) {
+        return LockStatus::Running;
     }
 
     LockStatus::Clear
@@ -404,8 +497,8 @@ pub fn print_status(config: &config::PsdConfig) {
 
     println!();
     println!(
-        "{:<14} {:<10} {:<20} {:<10} {}",
-        "PROFILE", "TYPE", "STATE", "PROCESS", "PATH / TARGET"
+        "{:<14} {:<10} {:<20} {:<10} PATH / TARGET",
+        "PROFILE", "TYPE", "STATE", "PROCESS"
     );
     println!("{}", "-".repeat(78));
 

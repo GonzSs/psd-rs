@@ -60,10 +60,10 @@ impl Drop for TempSandbox {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.root);
         let err_path = psd_rs::logging::error_state_path();
-        if let Ok(msg) = fs::read_to_string(&err_path) {
-            if msg.contains("psd-rs-test-") {
-                let _ = fs::remove_file(&err_path);
-            }
+        if let Ok(msg) = fs::read_to_string(&err_path)
+            && msg.contains("psd-rs-test-")
+        {
+            let _ = fs::remove_file(&err_path);
         }
     }
 }
@@ -458,4 +458,47 @@ fn test_config_inline_comments_auto_gecko_and_duplicate_rejection() {
     )
     .unwrap();
     assert!(config::load_from_path(&dup_cfg_path).is_err());
+}
+
+#[test]
+fn test_generic_app_detected_via_open_fd_without_lockfile() {
+    let sb = TempSandbox::new("generic-open-fd");
+    let cfg = BrowserConfig {
+        name: "nonexistent_app_binary_xyz".to_string(),
+        base_dir: sb.ssd.clone(),
+        profile_dir_name: "com.example.xyzapp".to_string(),
+        lock_file_name: "lockfile".to_string(),
+        exclude_patterns: Vec::new(),
+        browser_type: BrowserType::Generic,
+    };
+
+    let profile = sb.ssd.join("com.example.xyzapp");
+    fs::create_dir_all(&profile).unwrap();
+    let db_file = profile.join("cookies.sqlite");
+    fs::write(&db_file, b"sqlite-data").unwrap();
+
+    assert_eq!(inspect_browser_lock(&profile, &cfg, false), LockStatus::Clear);
+
+    // Spawn a child process holding an open descriptor on cookies.sqlite (no lockfile!).
+    // Use `exec sleep` so the shell replaces itself in-place (same PID, no orphaned grandchild).
+    let mut holder = process::Command::new("sh")
+        .arg("-c")
+        .arg(format!("exec 3<'{}'; exec sleep 30", db_file.display()))
+        .spawn()
+        .expect("spawn fd holder");
+
+    // Wait briefly for `sh` to open fd 3
+    let mut detected = false;
+    for _ in 0..50 {
+        if inspect_browser_lock(&profile, &cfg, false) == LockStatus::Running {
+            detected = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let _ = holder.kill();
+    let _ = holder.wait();
+
+    assert!(detected, "generic app holding open fd inside profile must be detected as Running");
+    assert_eq!(inspect_browser_lock(&profile, &cfg, false), LockStatus::Clear);
 }

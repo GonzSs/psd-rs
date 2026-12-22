@@ -41,10 +41,10 @@ fn expand_tilde(path: &str) -> PathBuf {
         if let Ok(home) = env::var("HOME") {
             return PathBuf::from(home).join(rest);
         }
-    } else if path == "~" {
-        if let Ok(home) = env::var("HOME") {
-            return PathBuf::from(home);
-        }
+    } else if path == "~"
+        && let Ok(home) = env::var("HOME")
+    {
+        return PathBuf::from(home);
     }
     PathBuf::from(path)
 }
@@ -123,13 +123,13 @@ pub fn find_firefox_default_profile(ini_content: &str) -> Option<String> {
             let section = &line[1..line.len() - 1];
             in_install_section =
                 section.len() >= 7 && section[..7].eq_ignore_ascii_case("install");
-        } else if in_install_section {
-            if let Some(eq_idx) = line.find('=') {
-                let key = line[..eq_idx].trim();
-                let val = line[eq_idx + 1..].trim();
-                if key.eq_ignore_ascii_case("default") && !val.is_empty() {
-                    return Some(val.to_string());
-                }
+        } else if in_install_section
+            && let Some(eq_idx) = line.find('=')
+        {
+            let key = line[..eq_idx].trim();
+            let val = line[eq_idx + 1..].trim();
+            if key.eq_ignore_ascii_case("default") && !val.is_empty() {
+                return Some(val.to_string());
             }
         }
     }
@@ -377,7 +377,7 @@ fn parse_global_option(config: &mut PsdConfig, line: &str, line_num: usize) -> R
             config.volatile_path = expand_tilde(value);
         }
         "loglevel" => {
-            config.log_level = LogLevel::from_str(value).ok_or_else(|| {
+            config.log_level = LogLevel::parse(value).ok_or_else(|| {
                 format!(
                     "Line {}: invalid LogLevel '{}' (expected error, info, or debug)",
                     line_num, value

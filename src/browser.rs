@@ -80,67 +80,67 @@ where
     }
 
     // --- 3. Adopt Existing RAM Symlink or Respect Custom External Symlink ---
-    if let Ok(metadata) = fs::symlink_metadata(&full_profile_path) {
-        if metadata.file_type().is_symlink() {
-            match fs::read_link(&full_profile_path) {
-                Ok(target) => {
-                    let resolved = resolve_symlink_target(&full_profile_path, &target);
-                    if resolved == volatile_path && volatile_path.exists() {
-                        if !static_backup_path.exists() {
-                            log_warn!(
-                                "[{}] Profile is active in RAM at {:?}, but SSD backup {:?} is missing. Recreating backup...",
-                                config.name,
-                                volatile_path,
-                                static_backup_path
-                            );
-                            if let Err(e) = fs::create_dir_all(&static_backup_path) {
-                                log_error!(
-                                    "[{}] Failed to create backup directory {:?}: {}",
-                                    config.name,
-                                    static_backup_path,
-                                    e
-                                );
-                                return BrowserInitOutcome::Skipped;
-                            }
-                            if let Err(e) = rsync(
-                                &volatile_path,
-                                &static_backup_path,
-                                &config.exclude_patterns,
-                            ) {
-                                log_error!(
-                                    "[{}] Failed to seed missing backup from RAM: {}",
-                                    config.name,
-                                    e
-                                );
-                                return BrowserInitOutcome::Skipped;
-                            }
-                            cleanup_stale_locks(&static_backup_path);
-                        }
-                        log_info!(
-                            "[{}] Profile is already active in RAM ({:?}). Adopting session.",
+    if let Ok(metadata) = fs::symlink_metadata(&full_profile_path)
+        && metadata.file_type().is_symlink()
+    {
+        match fs::read_link(&full_profile_path) {
+            Ok(target) => {
+                let resolved = resolve_symlink_target(&full_profile_path, &target);
+                if resolved == volatile_path && volatile_path.exists() {
+                    if !static_backup_path.exists() {
+                        log_warn!(
+                            "[{}] Profile is active in RAM at {:?}, but SSD backup {:?} is missing. Recreating backup...",
                             config.name,
-                            volatile_path
+                            volatile_path,
+                            static_backup_path
                         );
-                        return BrowserInitOutcome::Managed;
+                        if let Err(e) = fs::create_dir_all(&static_backup_path) {
+                            log_error!(
+                                "[{}] Failed to create backup directory {:?}: {}",
+                                config.name,
+                                static_backup_path,
+                                e
+                            );
+                            return BrowserInitOutcome::Skipped;
+                        }
+                        if let Err(e) = rsync(
+                            &volatile_path,
+                            &static_backup_path,
+                            &config.exclude_patterns,
+                        ) {
+                            log_error!(
+                                "[{}] Failed to seed missing backup from RAM: {}",
+                                config.name,
+                                e
+                            );
+                            return BrowserInitOutcome::Skipped;
+                        }
+                        cleanup_stale_locks(&static_backup_path);
                     }
-
                     log_info!(
-                        "[{}] Profile {:?} is an external symlink (-> {:?}). Skipping.",
+                        "[{}] Profile is already active in RAM ({:?}). Adopting session.",
                         config.name,
-                        full_profile_path,
-                        target
+                        volatile_path
                     );
-                    return BrowserInitOutcome::Skipped;
+                    return BrowserInitOutcome::Managed;
                 }
-                Err(e) => {
-                    log_error!(
-                        "[{}] Failed to read symlink {:?}: {}",
-                        config.name,
-                        full_profile_path,
-                        e
-                    );
-                    return BrowserInitOutcome::Skipped;
-                }
+
+                log_info!(
+                    "[{}] Profile {:?} is an external symlink (-> {:?}). Skipping.",
+                    config.name,
+                    full_profile_path,
+                    target
+                );
+                return BrowserInitOutcome::Skipped;
+            }
+            Err(e) => {
+                log_error!(
+                    "[{}] Failed to read symlink {:?}: {}",
+                    config.name,
+                    full_profile_path,
+                    e
+                );
+                return BrowserInitOutcome::Skipped;
             }
         }
     }
