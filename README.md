@@ -6,6 +6,17 @@ Inspired by [profile-sync-daemon](https://wiki.archlinux.org/title/Profile-sync-
 
 ---
 
+## What's New in v0.2.1
+
+- **Single-Instance Kernel Lock (`flock`):** Prevents multiple `psd-rs` processes from ever colliding or restoring profiles out from under an active daemon.
+- **Zero-Wakeup Event Loop & `SIGUSR1` Manual Sync:** Replaces `ctrlc` and the 1-second sleep loop with a single-threaded POSIX `sigaction` self-pipe + `poll()`, eliminating idle CPU wakeups and reacting to shutdown signals in `<1ms`. Send `SIGUSR1` (e.g. `sv 1 ~/.config/runit/service/psd-rs`) to flush RAM back to SSD immediately.
+- **Parallel Startup & Shutdown:** Initializes and restores configured profiles concurrently via `std::thread::scope`, cutting multi-browser startup/shutdown times and fitting comfortably inside `runit`'s stop timeout.
+- **Non-Destructive Lifecycle & Full Crash Recovery:**
+  - Stages profiles into `/dev/shm` via `rsync` *before* swapping the physical folder to `-backup`, shrinking the swap window from seconds to microseconds.
+  - Automatically heals orphaned `-backup` directories if interrupted mid-swap and adopts existing RAM sessions across daemon restarts.
+  - Hardened shutdown never moves physical profiles aside without a verified backup, preserves RAM data if a final sync fails, and uses `EPIPE`-safe logging.
+- **Read-Only Status CLI (`psd-rs --status`):** Inspect daemon lock state and whether each configured profile is active in RAM, on disk, or needs attention without touching any files.
+
 ## What's New in v0.2.0
 
 - **Separation of Mechanism from Policy:** No hardcoded browsers or detection heuristics. The daemon is completely driven by a plain-text configuration file (`~/.config/psd-rs/config`) using an `ssh_config`-style syntax.
@@ -69,7 +80,7 @@ Browser whatrust
 
 | Keyword | Description | Default |
 |---|---|---|
-| `SyncInterval` | Seconds between periodic RAM-to-disk background syncs | `3600` (1 hour) |
+| `SyncInterval` | Seconds between periodic RAM-to-disk background syncs (`0` disables periodic sync) | `3600` (1 hour) |
 | `CooldownDelay` | Milliseconds to wait for filesystem lock settlement | `1500` |
 | `ShutdownGracePeriod` | Milliseconds to wait for browser processes to exit on shutdown | `3000` |
 | `VolatilePath` | Base path for volatile RAM storage | `/dev/shm` |
@@ -174,6 +185,24 @@ chmod +x ~/.config/runit/sv/psd-rs/run ~/.config/runit/sv/psd-rs/log/run
 
 ```bash
 ln -s ~/.config/runit/sv/psd-rs ~/.config/runit/service/psd-rs
+```
+
+### Status & On-Demand Sync
+
+Check live daemon and profile state (read-only):
+
+```bash
+psd-rs --status
+```
+
+Trigger an immediate RAM-to-SSD sync without restarting the daemon:
+
+```bash
+# Runit
+sv 1 ~/.config/runit/service/psd-rs
+
+# Systemd / Generic
+pkill -USR1 -x psd-rs
 ```
 
 ---

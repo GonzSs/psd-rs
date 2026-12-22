@@ -1,15 +1,15 @@
 // config.rs — ssh_config-style configuration parser.
 //
 // Reads ~/.config/psd-rs/config (or $XDG_CONFIG_HOME/psd-rs/config).
-// Format: keyword-value pairs separated by whitespace, # comments,
-// "Browser <name>" blocks with indented options.
+// Format: keyword-value pairs separated by whitespace, # comments (full-line
+// and inline), "Browser <name>" blocks with indented options.
 
 use std::env;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
-use crate::logging::LogLevel;
-use crate::{BrowserConfig, BrowserType};
+use crate::logging::{write_stderr, LogLevel};
+use crate::{get_volatile_path, leaf_name, BrowserConfig, BrowserType};
 
 /// Global configuration for the psd-rs daemon.
 pub struct PsdConfig {
@@ -49,6 +49,37 @@ fn expand_tilde(path: &str) -> PathBuf {
     PathBuf::from(path)
 }
 
+/// Strip trailing `# ...` comments outside double quotes while preserving
+/// leading indentation.
+///
+/// Matches ssh_config / shell conventions: `#` starts a comment at the start
+/// of a line or when preceded by whitespace outside double quotes, so unquoted
+/// paths containing `#` (e.g. `my#profile`) remain intact.
+pub fn strip_inline_comment(line: &str) -> &str {
+    let mut in_quotes = false;
+    let mut prev_was_whitespace = true;
+
+    for (byte_idx, c) in line.char_indices() {
+        match c {
+            '"' => {
+                in_quotes = !in_quotes;
+                prev_was_whitespace = false;
+            }
+            '#' if !in_quotes && prev_was_whitespace => {
+                return line[..byte_idx].trim_end();
+            }
+            c if c.is_whitespace() => {
+                prev_was_whitespace = true;
+            }
+            _ => {
+                prev_was_whitespace = false;
+            }
+        }
+    }
+
+    line.trim_end()
+}
+
 /// Parse a space-separated value list, respecting double-quoted strings.
 ///
 /// Example: `Cache "Code Cache" GPUCache` → ["Cache", "Code Cache", "GPUCache"]
@@ -60,7 +91,7 @@ fn parse_space_separated(s: &str) -> Vec<String> {
     for c in s.chars() {
         match c {
             '"' => in_quotes = !in_quotes,
-            ' ' if !in_quotes => {
+            ' ' | '\t' if !in_quotes => {
                 if !current.is_empty() {
                     result.push(current.clone());
                     current.clear();
@@ -96,7 +127,7 @@ pub fn find_firefox_default_profile(ini_content: &str) -> Option<String> {
             if let Some(eq_idx) = line.find('=') {
                 let key = line[..eq_idx].trim();
                 let val = line[eq_idx + 1..].trim();
-                if key.eq_ignore_ascii_case("default") {
+                if key.eq_ignore_ascii_case("default") && !val.is_empty() {
                     return Some(val.to_string());
                 }
             }
@@ -106,6 +137,7 @@ pub fn find_firefox_default_profile(ini_content: &str) -> Option<String> {
     // Fallback: check [ProfileX] sections
     let mut current_profile_path: Option<&str> = None;
     let mut is_default_profile = false;
+    let mut first_profile_path: Option<&str> = None;
 
     for line in ini_content.lines() {
         let line = line.trim();
@@ -117,12 +149,15 @@ pub fn find_firefox_default_profile(ini_content: &str) -> Option<String> {
             if is_default_profile && current_profile_path.is_some() {
                 return current_profile_path.map(|s| s.to_string());
             }
+            if first_profile_path.is_none() {
+                first_profile_path = current_profile_path;
+            }
             current_profile_path = None;
             is_default_profile = false;
         } else if let Some(eq_idx) = line.find('=') {
             let key = line[..eq_idx].trim();
             let val = line[eq_idx + 1..].trim();
-            if key.eq_ignore_ascii_case("path") {
+            if key.eq_ignore_ascii_case("path") && !val.is_empty() {
                 current_profile_path = Some(val);
             } else if key.eq_ignore_ascii_case("default") && val == "1" {
                 is_default_profile = true;
@@ -134,22 +169,32 @@ pub fn find_firefox_default_profile(ini_content: &str) -> Option<String> {
         return current_profile_path.map(|s| s.to_string());
     }
 
-    current_profile_path.map(|s| s.to_string())
+    current_profile_path
+        .or(first_profile_path)
+        .map(|s| s.to_string())
 }
 
-/// Load the psd-rs configuration from the config file.
-///
-/// Searches for the config file at $XDG_CONFIG_HOME/psd-rs/config,
-/// falling back to ~/.config/psd-rs/config.
-pub fn load() -> Result<PsdConfig, String> {
+/// Resolve the default configuration file path ($XDG_CONFIG_HOME/psd-rs/config
+/// or ~/.config/psd-rs/config).
+pub fn default_config_path() -> PathBuf {
     let config_dir = env::var("XDG_CONFIG_HOME")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
         .map(PathBuf::from)
-        .unwrap_or_else(|_| {
+        .unwrap_or_else(|| {
             let home = env::var("HOME").unwrap_or_default();
             PathBuf::from(home).join(".config")
         });
-    let config_path = config_dir.join("psd-rs").join("config");
+    config_dir.join("psd-rs").join("config")
+}
 
+/// Load the psd-rs configuration from the default config file location.
+pub fn load() -> Result<PsdConfig, String> {
+    load_from_path(&default_config_path())
+}
+
+/// Load and validate a psd-rs configuration from an explicit path.
+pub fn load_from_path(config_path: &Path) -> Result<PsdConfig, String> {
     if !config_path.exists() {
         return Err(format!(
             "Configuration file not found: {}\n\
@@ -158,32 +203,36 @@ pub fn load() -> Result<PsdConfig, String> {
         ));
     }
 
-    let content = fs::read_to_string(&config_path)
+    let content = fs::read_to_string(config_path)
         .map_err(|e| format!("Failed to read config file {}: {}", config_path.display(), e))?;
 
-    let mut config = parse(&content)?;
+    let mut config = parse_str(&content)?;
 
     // Resolve "auto" ProfileDir for gecko browsers
     resolve_auto_profiles(&mut config)?;
 
+    // Reject duplicate profile or volatile RAM paths so parallel tasks never collide
+    validate_unique_targets(&config)?;
+
     Ok(config)
 }
 
-/// Parse config file content into a PsdConfig.
-fn parse(content: &str) -> Result<PsdConfig, String> {
+/// Parse raw config file text into an unresolved `PsdConfig`.
+pub fn parse_str(content: &str) -> Result<PsdConfig, String> {
     let mut config = PsdConfig::default();
     let mut current_browser: Option<BrowserBuilder> = None;
 
-    for (line_num, line) in content.lines().enumerate() {
-        let trimmed = line.trim();
+    for (line_num, raw_line) in content.lines().enumerate() {
+        let stripped = strip_inline_comment(raw_line);
+        let trimmed = stripped.trim();
 
         // Skip comments and empty lines
-        if trimmed.is_empty() || trimmed.starts_with('#') {
+        if trimmed.is_empty() {
             continue;
         }
 
         // Indented lines belong to the current Browser block
-        let is_indented = line.starts_with(' ') || line.starts_with('\t');
+        let is_indented = stripped.starts_with(' ') || stripped.starts_with('\t');
 
         if is_indented {
             let browser = current_browser.as_mut().ok_or_else(|| {
@@ -195,23 +244,59 @@ fn parse(content: &str) -> Result<PsdConfig, String> {
             })?;
             parse_browser_option(browser, trimmed, line_num + 1)?;
         } else if let Some(name) = trimmed.strip_prefix("Browser ") {
-            // Finalize the previous browser block, if any
+            let name = name.trim();
+            if name.is_empty() {
+                return Err(format!("Line {}: Browser block is missing a name", line_num + 1));
+            }
             if let Some(builder) = current_browser.take() {
                 config.browsers.push(builder.build()?);
             }
-            current_browser = Some(BrowserBuilder::new(name.trim().to_string()));
+            current_browser = Some(BrowserBuilder::new(name.to_string()));
         } else {
-            // Global option
             parse_global_option(&mut config, trimmed, line_num + 1)?;
         }
     }
 
-    // Finalize the last browser block
     if let Some(builder) = current_browser.take() {
         config.browsers.push(builder.build()?);
     }
 
     Ok(config)
+}
+
+/// Ensure no two Browser blocks resolve to the same physical profile path or
+/// the same volatile RAM directory.
+pub fn validate_unique_targets(config: &PsdConfig) -> Result<(), String> {
+    for i in 0..config.browsers.len() {
+        let a = &config.browsers[i];
+        let a_profile = a.base_dir.join(&a.profile_dir_name);
+        let a_leaf = leaf_name(&a_profile, &a.profile_dir_name);
+        let a_volatile = get_volatile_path(&config.volatile_path, &a.name, &a_leaf);
+
+        for b in &config.browsers[(i + 1)..] {
+            let b_profile = b.base_dir.join(&b.profile_dir_name);
+            if a_profile == b_profile {
+                return Err(format!(
+                    "Duplicate profile directory '{}' configured in both Browser '{}' and Browser '{}'",
+                    a_profile.display(),
+                    a.name,
+                    b.name
+                ));
+            }
+
+            let b_leaf = leaf_name(&b_profile, &b.profile_dir_name);
+            let b_volatile = get_volatile_path(&config.volatile_path, &b.name, &b_leaf);
+            if a_volatile == b_volatile {
+                return Err(format!(
+                    "Duplicate volatile RAM target '{}' for Browser '{}' and Browser '{}' (use distinct Browser names)",
+                    a_volatile.display(),
+                    a.name,
+                    b.name
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Resolve ProfileDir "auto" for gecko browsers by reading profiles.ini.
@@ -289,7 +374,7 @@ fn parse_global_option(config: &mut PsdConfig, line: &str, line_num: usize) -> R
             })?;
         }
         "volatilepath" => {
-            config.volatile_path = PathBuf::from(value);
+            config.volatile_path = expand_tilde(value);
         }
         "loglevel" => {
             config.log_level = LogLevel::from_str(value).ok_or_else(|| {
@@ -300,10 +385,10 @@ fn parse_global_option(config: &mut PsdConfig, line: &str, line_num: usize) -> R
             })?;
         }
         _ => {
-            eprintln!(
-                "[WARNING] Line {}: unknown global option '{}', ignoring",
+            write_stderr(&format!(
+                "[WARN] Line {}: unknown global option '{}', ignoring\n",
                 line_num, key
-            );
+            ));
         }
     }
     Ok(())
@@ -349,14 +434,12 @@ impl BrowserBuilder {
             )
         })?;
 
-        // Default lock file based on browser type
         let lock_file = self.lock_file.unwrap_or_else(|| match browser_type {
             BrowserType::Chromium => "SingletonLock".to_string(),
             BrowserType::Gecko => "lock".to_string(),
             BrowserType::Generic => "lockfile".to_string(),
         });
 
-        // Default exclude patterns based on browser type
         let exclude = if self.exclude.is_empty() {
             match browser_type {
                 BrowserType::Chromium => vec![
@@ -426,10 +509,10 @@ fn parse_browser_option(
             builder.exclude = parse_space_separated(value);
         }
         _ => {
-            eprintln!(
-                "[WARNING] Browser '{}', line {}: unknown option '{}', ignoring",
+            write_stderr(&format!(
+                "[WARN] Browser '{}', line {}: unknown option '{}', ignoring\n",
                 builder.name, line_num, key
-            );
+            ));
         }
     }
     Ok(())

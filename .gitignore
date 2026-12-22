@@ -7,3 +7,5 @@ tmp/
 LOGIC.org
 architecture.html
 *.tar.gz
+*.tar.gz.asc
+*.tar.gz.sha256

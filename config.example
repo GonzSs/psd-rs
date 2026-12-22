@@ -9,7 +9,8 @@
 # These apply to all browsers unless noted otherwise.
 # Uncomment and modify as needed. Shown values are the defaults.
 #
-# How often to sync RAM back to SSD (seconds)
+# How often to sync RAM back to SSD (seconds; set 0 to disable periodic sync
+# and sync only on SIGUSR1 or daemon shutdown)
 # SyncInterval 3600
 #
 # Delay after detecting stale lock files before proceeding (milliseconds)

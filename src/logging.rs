@@ -1,20 +1,18 @@
-// logging.rs — Three-level logging with error state file and BEL alerting.
+// logging.rs — Pipe-safe logging with error state file and BEL alerting.
 //
-// Error messages always print, emit a terminal BEL (\x07), and write a
-// persistent error state file so external monitoring can detect failures.
-// Info and debug messages are gated by the configured LogLevel.
+// Uses locked stderr writes that ignore BrokenPipe (EPIPE) errors instead of
+// panicking via eprintln!, ensuring a closed logger pipe during system shutdown
+// can never trigger panic="abort" mid-restore.
 
-use std::env;
 use std::fs;
+use std::io::{self, Write};
 use std::path::PathBuf;
 use std::sync::OnceLock;
 
 /// Logging verbosity level for psd-rs output.
 ///
 /// Variants are ordered by verbosity: Error < Info < Debug.
-/// The derived PartialOrd uses declaration order, so comparisons
-/// like `level >= LogLevel::Info` work correctly.
-#[derive(Clone, Copy, PartialEq, PartialOrd)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum LogLevel {
     Error,
     Info,
@@ -47,18 +45,23 @@ pub fn level() -> LogLevel {
     *LOG_LEVEL.get().unwrap_or(&LogLevel::Info)
 }
 
-/// Returns the path to the error state file.
+/// Write a pre-formatted message to stderr atomically without panicking on EPIPE.
+pub fn write_stderr(line: &str) {
+    let stderr = io::stderr();
+    let mut handle = stderr.lock();
+    let _ = handle.write_all(line.as_bytes());
+    let _ = handle.flush();
+}
+
+/// Returns the path to the persistent error state file.
 ///
-/// Uses $XDG_RUNTIME_DIR (typically /run/user/$UID on systemd) with
-/// a fallback to /tmp for runit or other init systems.
-fn error_state_path() -> PathBuf {
-    let runtime_dir = env::var("XDG_RUNTIME_DIR")
-        .unwrap_or_else(|_| "/tmp".to_string());
-    PathBuf::from(runtime_dir).join("psd-rs.error")
+/// Uses $XDG_RUNTIME_DIR/psd-rs.error with a multi-user-safe fallback to
+/// /tmp/psd-rs-<uid>.error on runit or non-systemd setups.
+pub fn error_state_path() -> PathBuf {
+    crate::sys::runtime_file_path("psd-rs.error")
 }
 
 /// Write the error state file to signal a critical failure.
-/// External scripts or shell prompts can check for this file.
 pub fn write_error_state(msg: &str) {
     let path = error_state_path();
     let _ = fs::write(&path, msg);
@@ -77,9 +80,18 @@ pub fn clear_error_state() {
 macro_rules! log_error {
     ($($arg:tt)*) => {{
         let msg = format!($($arg)*);
-        eprintln!("[ERROR] {}", msg);
-        eprint!("\x07");
+        $crate::logging::write_stderr(&format!("[ERROR] {}\x07\n", msg));
         $crate::logging::write_error_state(&msg);
+    }};
+}
+
+/// Log a warning message. Printed at Info and Debug levels without BEL/error file.
+#[macro_export]
+macro_rules! log_warn {
+    ($($arg:tt)*) => {{
+        if $crate::logging::level() >= $crate::logging::LogLevel::Info {
+            $crate::logging::write_stderr(&format!("[WARN] {}\n", format!($($arg)*)));
+        }
     }};
 }
 
@@ -88,7 +100,7 @@ macro_rules! log_error {
 macro_rules! log_info {
     ($($arg:tt)*) => {{
         if $crate::logging::level() >= $crate::logging::LogLevel::Info {
-            eprintln!("[INFO] {}", format!($($arg)*));
+            $crate::logging::write_stderr(&format!("[INFO] {}\n", format!($($arg)*)));
         }
     }};
 }
@@ -98,7 +110,7 @@ macro_rules! log_info {
 macro_rules! log_debug {
     ($($arg:tt)*) => {{
         if $crate::logging::level() >= $crate::logging::LogLevel::Debug {
-            eprintln!("[DEBUG] {}", format!($($arg)*));
+            $crate::logging::write_stderr(&format!("[DEBUG] {}\n", format!($($arg)*)));
         }
     }};
 }
